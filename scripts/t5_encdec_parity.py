@@ -7,15 +7,20 @@ from transformers.models.t5 import T5ForConditionalGeneration, T5TokenizerFast
 from transformers.models.t5.configuration_t5 import T5Config as T5ConfigHF
 from transformers.tokenization_utils_base import BatchEncoding, TruncationStrategy
 from transformers.utils.generic import PaddingStrategy, TensorType
+from torch.nn.attention import SDPBackend, sdpa_kernel
 
 from nai_t5 import (
+    T5,
     T5Config,
-    hf_to_based_t5_state,
     label_mask_to_decoder_mask,
     labels_to_decoder_input_ids,
-    to_based_config,
 )
-from nai_t5 import T5
+from nai_t5.t5_hf import (
+    to_based_config,
+    hf_to_based_t5_state,
+    replace_gates,
+    replace_norms,
+)
 
 
 def main():
@@ -32,7 +37,7 @@ def main():
         return_tensors=TensorType.PYTORCH,
         padding=PaddingStrategy.LONGEST,
         truncation=TruncationStrategy.DO_NOT_TRUNCATE,
-        add_special_tokens=False,
+        add_special_tokens=True,
     ).to(device)
     label_encoding: BatchEncoding = hf_tokenizer(
         ["<pad><extra_id_0> day<extra_id_1> dog"],
@@ -59,11 +64,22 @@ def main():
     converted_enc_state: Dict[str, Tensor] = hf_to_based_t5_state(hf_state, my_config)
     my_t5.load_state_dict(converted_enc_state)
 
+    # NOTE: we are CHANGING the HF implementation!!
+    # use torch built-in RMSNorm and GELU.
+    # these are subtlely but acceptably different; eliminate them as a confounding factor
+    # so that we can measure parity of *everything else*
+    replace_gates(hf_t5)
+    replace_norms(hf_t5)
+
     my_t5.to(device)
     hf_t5.to(device)
 
     seed = 42
-    with inference_mode(), autocast(device_type=device.type, dtype=torch.bfloat16):
+    with (
+        inference_mode(),
+        autocast(device_type=device.type, dtype=torch.bfloat16),
+        sdpa_kernel(SDPBackend.MATH),
+    ):
         # seed the random, so that we can parity-test things like dropout (if enabled)
         torch.manual_seed(seed)
         hf_out = hf_t5.forward(
@@ -91,7 +107,7 @@ def main():
             encoder_input_mask=input_ids_mask.bool(),
             decoder_input_mask=decoder_mask.bool(),
         )
-        assert hf_out.logits.allclose(my_out, atol=0.5), "HF and NAI logits do not match"
+        assert hf_out.logits.allclose(my_out), "HF and NAI logits do not match"
     pass  # somewhere to put your breakpoint
 
 
